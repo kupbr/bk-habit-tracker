@@ -1,8 +1,7 @@
 import React, { useState, useEffect } from 'react';
+import { supabase } from './supabaseClient'; // Vergiss nicht, diese Datei anzulegen!
 
-const initialData = [];
-
-// Hilfsfunktion: Berechnet das lokale Datum sicher im Format YYYY-MM-DD
+// --- HILFSFUNKTIONEN ---
 const getLocalDateString = (date) => {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -10,7 +9,6 @@ const getLocalDateString = (date) => {
   return `${year}-${month}-${day}`;
 };
 
-// Berechnet das 14-Tage Fenster (Aktueller Montag bis Sonntag nächste Woche)
 const getTwoWeekBlock = () => {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
@@ -28,10 +26,7 @@ const getTwoWeekBlock = () => {
     dates.push({ iso: isoDate, display: formatter.format(d) });
   }
   
-  return { 
-    startDateIso: getLocalDateString(startDate), 
-    dates 
-  };
+  return { startDateIso: getLocalDateString(startDate), dates };
 };
 
 const getTaskConfig = (task, blockStartDate) => {
@@ -40,97 +35,150 @@ const getTaskConfig = (task, blockStartDate) => {
   const currentYear = `${d.getFullYear()}`;
 
   switch (task.type) {
-    case 'daily':
-      return { cells: 14, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
-    case 'weekly':
-      return { cells: task.count * 2, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
-    case 'monthly':
-      return { cells: task.count, label: 'Dieser Monat', keyPrefix: `${task.id}-month-${currentMonth}` };
-    case 'yearly':
-      return { cells: task.count, label: 'Dieses Jahr', keyPrefix: `${task.id}-year-${currentYear}` };
-    default:
-      return { cells: 14, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
+    case 'daily': return { cells: 14, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
+    case 'weekly': return { cells: task.count * 2, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
+    case 'monthly': return { cells: task.count, label: 'Dieser Monat', keyPrefix: `${task.id}-month-${currentMonth}` };
+    case 'yearly': return { cells: task.count, label: 'Dieses Jahr', keyPrefix: `${task.id}-year-${currentYear}` };
+    default: return { cells: 14, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
   }
 };
 
+// --- HAUPT-KOMPONENTE ---
 export default function HabitTracker() {
+  // 1. Auth & Lade-States
+  const [session, setSession] = useState(null);
+  const [loading, setLoading] = useState(true);
+
+  // 2. Daten-States
   const [block, setBlock] = useState(getTwoWeekBlock());
+  const [rooms, setRooms] = useState([]);
+  const [cellStatus, setCellStatus] = useState({});
+  const [log, setLog] = useState([]);
 
-  const [rooms, setRooms] = useState(() => {
-    const saved = localStorage.getItem('habitRoomsBlock');
-    return saved ? JSON.parse(saved) : initialData;
-  });
-
-  const [cellStatus, setCellStatus] = useState(() => {
-    const saved = localStorage.getItem('habitStatusBlock');
-    return saved ? JSON.parse(saved) : {};
-  });
-
-  const [log, setLog] = useState(() => {
-    const saved = localStorage.getItem('habitLogBlock');
-    return saved ? JSON.parse(saved) : [];
-  });
-
-  const [newTaskName, setNewTaskName] = useState('');
+  // 3. Formular-States
   const [newRoomName, setNewRoomName] = useState('Küche');
-  const [intervalType, setIntervalType] = useState('weekly');
+  const [newTaskName, setNewTaskName] = useState('');
+  const [intervalType, setIntervalType] = useState('daily');
   const [intervalCount, setIntervalCount] = useState(1);
 
-  useEffect(() => { localStorage.setItem('habitRoomsBlock', JSON.stringify(rooms)); }, [rooms]);
-  useEffect(() => { localStorage.setItem('habitStatusBlock', JSON.stringify(cellStatus)); }, [cellStatus]);
-  useEffect(() => { localStorage.setItem('habitLogBlock', JSON.stringify(log)); }, [log]);
+  // --- DATENBANK & AUTH LOGIK ---
+  
+  useEffect(() => {
+    // Check initial session
+    supabase.auth.getSession().then(({ data: { session } }) => setSession(session));
+    // Listen for login/logout
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((_e, session) => setSession(session));
+    return () => subscription.unsubscribe();
+  }, []);
 
   useEffect(() => {
-    const interval = setInterval(() => { setBlock(getTwoWeekBlock()); }, 1000 * 60 * 60); 
+    if (session) fetchData();
+  }, [session, block.startDateIso]);
+
+  // Aktualisiert das Datumsfenster regelmäßig
+  useEffect(() => {
+    const interval = setInterval(() => setBlock(getTwoWeekBlock()), 1000 * 60 * 60); 
     return () => clearInterval(interval);
   }, []);
 
-const handleAddTask = (e) => {
-  e.preventDefault();
-  if (!newTaskName.trim() || !newRoomName.trim()) return;
+  const fetchData = async () => {
+    setLoading(true);
+    // Lade Räume mit ihren Tasks (Supabase verknüpft das automatisch durch den Foreign Key)
+    const { data: roomsData } = await supabase.from('rooms').select('*, tasks(*)').eq('user_id', session.user.id);
+    
+    // Lade die Logs
+    const { data: logsData } = await supabase.from('logs').select('*, tasks(name)');
 
-  const newTask = {
-    id: 't_' + Date.now(),
-    name: newTaskName,
-    type: intervalType,
-    count: intervalCount === 'daily' ? 1 : intervalCount
-  };
+    setRooms(roomsData || []);
 
-  setRooms(prevRooms => {
-    const existingRoomIndex = prevRooms.findIndex(
-      r => r.room.toLowerCase() === newRoomName.toLowerCase()
-    );
-
-    if (existingRoomIndex >= 0) {
-      // Wir erstellen ein komplett neues Array...
-      return prevRooms.map((room, index) => {
-        if (index === existingRoomIndex) {
-          // ...und für den betroffenen Raum ein komplett neues Objekt
-          return {
-            ...room,
-            tasks: [...room.tasks, newTask] // Neue Liste mit der neuen Aufgabe
-          };
-        }
-        return room; // Alle anderen Räume bleiben, wie sie sind
-      });
-    } else {
-      // Neuer Raum: Einfach hinten anfügen
-      return [...prevRooms, { room: newRoomName, tasks: [newTask] }];
+    // Rekonstruiere cellStatus aus der Datenbank
+    const newCellStatus = {};
+    if (logsData) {
+      logsData.forEach(l => { newCellStatus[l.period_key] = l.status; });
     }
-  });
-  
-  setNewTaskName(''); 
-};
+    setCellStatus(newCellStatus);
 
-  const handleDeleteTask = (roomName, taskId) => {
-    if (!window.confirm("Möchtest du diese Aufgabe wirklich löschen? Historische Log-Einträge bleiben erhalten.")) return;
-    setRooms(prevRooms => prevRooms.map(room => {
-      if (room.room === roomName) return { ...room, tasks: room.tasks.filter(task => task.id !== taskId) };
-      return room;
-    }).filter(room => room.tasks.length > 0));
+    // Rekonstruiere das sichtbare Logbuch
+    if (logsData) {
+      const formattedLogs = logsData.map(l => ({
+        id: l.id,
+        taskId: l.task_id,
+        taskName: l.tasks?.name || 'Gelöschte Aufgabe',
+        periodKey: l.period_key,
+        timestamp: new Date(l.created_at).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' })
+      })).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)); // Neueste oben
+      setLog(formattedLogs);
+    }
+    
+    setLoading(false);
   };
 
-  // --- NEU: Dynamische Berechnung der Zellen-Zustände ---
+  const handleAddTask = async (e) => {
+    e.preventDefault();
+    if (!newTaskName.trim() || !newRoomName.trim()) return;
+
+    // Suche existierenden Raum oder lege neuen an
+    let roomId;
+    const existingRoom = rooms.find(r => r.name.toLowerCase() === newRoomName.toLowerCase());
+
+    if (existingRoom) {
+      roomId = existingRoom.id;
+    } else {
+      const { data: newRoom } = await supabase
+        .from('rooms')
+        .insert([{ name: newRoomName, user_id: session.user.id }])
+        .select().single();
+      if (newRoom) roomId = newRoom.id;
+    }
+
+    if (roomId) {
+      await supabase.from('tasks').insert([{
+        room_id: roomId,
+        name: newTaskName,
+        type: intervalType,
+        count: intervalType === 'daily' ? 1 : intervalCount
+      }]);
+      setNewTaskName('');
+      fetchData(); // Lädt die frischen Daten aus der Cloud
+    }
+  };
+
+  const handleDeleteTask = async (taskId) => {
+    if (!window.confirm("Möchtest du diese Aufgabe wirklich löschen?")) return;
+    await supabase.from('tasks').delete().eq('id', taskId);
+    fetchData();
+  };
+
+  const handleCellClick = async (task, cell) => {
+    let nextState = 'open';
+
+    if (cell.effectiveStatus === 'missed' && cell.rawStatus === 'open') {
+      nextState = 'done';
+    } else {
+      if (cell.rawStatus === 'open') nextState = 'done';
+      else if (cell.rawStatus === 'done') nextState = 'missed';
+      else nextState = 'open';
+    }
+
+    // Optimistisches UI-Update (damit es sich sofort schnell anfühlt, während die DB lädt)
+    setCellStatus(prev => ({ ...prev, [cell.key]: nextState }));
+
+    if (nextState === 'open') {
+      // Löschen
+      await supabase.from('logs').delete().match({ task_id: task.id, period_key: cell.key });
+    } else {
+      // Einfügen oder Aktualisieren (Upsert)
+      await supabase.from('logs').upsert({
+        task_id: task.id,
+        period_key: cell.key,
+        status: nextState
+      }, { onConflict: 'task_id, period_key' }); 
+    }
+    fetchData(); // Gleicht UI nochmal final mit der DB ab
+  };
+
+  // --- RENDERING & UI-LOGIK ---
+
   const getRowData = (task, config, blockDates) => {
     const todayIso = getLocalDateString(new Date());
     let missCount = 0;
@@ -141,7 +189,6 @@ const handleAddTask = (e) => {
       let rawStatus = cellStatus[key] || 'open';
       let effectiveStatus = rawStatus;
 
-      // Die Magie: Wenn eine tägliche Aufgabe in der Vergangenheit liegt und nicht 'done' ist -> automatisch 'missed'
       if (task.type === 'daily' && blockDates[i]) {
         const cellDate = blockDates[i].iso;
         if (cellDate < todayIso && rawStatus !== 'done') {
@@ -164,39 +211,6 @@ const handleAddTask = (e) => {
     return cells;
   };
 
-  // Klick-Logik aktualisiert, um mit den smarten Auto-Zuständen umzugehen
-  const handleCellClick = (task, cell) => {
-    setCellStatus(prev => {
-      let nextState = 'open';
-
-      // Wenn die Zelle vom System automatisch auf 'missed' gesetzt wurde, 
-      // der *gespeicherte* Status aber noch 'open' ist (du hast sie vergessen).
-      if (cell.effectiveStatus === 'missed' && cell.rawStatus === 'open') {
-        nextState = 'done'; // Erster Klick: Doch noch erledigt eintragen!
-      } else {
-        // Normale manuelle Klick-Reihenfolge
-        if (cell.rawStatus === 'open') nextState = 'done';
-        else if (cell.rawStatus === 'done') nextState = 'missed';
-        else nextState = 'open';
-      }
-
-      if (nextState === 'done') {
-        const logEntry = {
-          id: Date.now(),
-          taskId: task.id,
-          taskName: task.name,
-          periodKey: cell.key,
-          timestamp: new Date().toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' })
-        };
-        setLog(prevLog => [logEntry, ...prevLog]); 
-      } else if (cell.rawStatus === 'done') {
-        setLog(prevLog => prevLog.filter(entry => entry.periodKey !== cell.key));
-      }
-
-      return { ...prev, [cell.key]: nextState };
-    });
-  };
-
   const getCellColor = (cell) => {
     if (cell.effectiveStatus === 'done') return 'bg-green-500 hover:bg-green-600';
     if (cell.effectiveStatus === 'missed' || cell.cascadeLevel > 0) {
@@ -212,16 +226,23 @@ const handleAddTask = (e) => {
     return `${task.count}x pro ${typeNames[task.type]}`;
   };
 
+  // --- ZEIGE LOGIN-SCREEN WENN NICHT EINGELOGGT ---
+  if (!session) return <AuthScreen />;
+  if (loading && rooms.length === 0) return <div className="p-8 text-center text-gray-500">Lade Daten aus der Cloud...</div>;
+
   return (
     <div className="p-8 max-w-6xl mx-auto font-sans">
       <div className="flex justify-between items-center mb-8">
-        <h1 className="text-3xl font-bold text-gray-800">Habit Tracker</h1>
-        <button 
-          onClick={() => { if(window.confirm('Alles komplett löschen?')) { localStorage.clear(); window.location.reload(); } }}
-          className="bg-red-100 text-red-600 px-4 py-2 rounded-md hover:bg-red-200 text-sm font-semibold"
-        >
-          Reset
-        </button>
+        <h1 className="text-3xl font-bold text-gray-800">Cloud Tracker</h1>
+        <div className="flex gap-4 items-center">
+          <span className="text-sm text-gray-500">{session.user.email}</span>
+          <button 
+            onClick={() => supabase.auth.signOut()} 
+            className="bg-gray-200 text-gray-700 px-3 py-1 rounded text-sm hover:bg-gray-300"
+          >
+            Ausloggen
+          </button>
+        </div>
       </div>
 
       <form onSubmit={handleAddTask} className="mb-8 p-5 bg-white border border-gray-200 rounded-lg shadow-sm flex flex-wrap gap-4 items-end">
@@ -286,15 +307,14 @@ const handleAddTask = (e) => {
       </div>
 
       {rooms.map(roomData => (
-        <div key={roomData.room} className="mb-8 bg-white border border-gray-200 rounded-lg overflow-hidden shadow-sm">
+        <div key={roomData.id} className="mb-8 bg-white border border-gray-200 rounded-lg overflow-hidden shadow-sm">
           <div className="bg-gray-800 text-white p-3 font-semibold text-lg">
-            {roomData.room}
+            {roomData.name}
           </div>
           
           <div className="p-5">
-            {roomData.tasks.map(task => {
+            {roomData.tasks && roomData.tasks.map(task => {
               const config = getTaskConfig(task, block.startDateIso);
-              // Hier holen wir uns die smarten Zellen-Daten für die ganze Zeile
               const rowCells = getRowData(task, config, block.dates);
 
               return (
@@ -307,7 +327,7 @@ const handleAddTask = (e) => {
                       </span>
                     </div>
                     <button
-                      onClick={() => handleDeleteTask(roomData.room, task.id)}
+                      onClick={() => handleDeleteTask(task.id)}
                       className="text-red-300 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded hover:bg-red-50"
                       title="Aufgabe löschen"
                     >✕</button>
@@ -351,6 +371,60 @@ const handleAddTask = (e) => {
             ))}
           </ul>
         )}
+      </div>
+    </div>
+  );
+}
+
+// --- EINFACHER LOGIN-SCREEN ---
+function AuthScreen() {
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const handleLogin = async (type) => {
+    setLoading(true);
+    const { error } = type === 'login' 
+      ? await supabase.auth.signInWithPassword({ email, password })
+      : await supabase.auth.signUp({ email, password });
+      
+    if (error) alert(error.message);
+    else if (type === 'signup') alert("Registrierung erfolgreich! Bitte prüfe deine E-Mails (falls in Supabase aktiviert) oder logge dich direkt ein.");
+    setLoading(false);
+  };
+
+  return (
+    <div className="flex flex-col items-center justify-center min-h-screen bg-gray-100 font-sans">
+      <div className="p-8 bg-white shadow-xl rounded-lg w-full max-w-sm">
+        <h2 className="text-3xl font-bold mb-8 text-center text-gray-800">Habit Tracker</h2>
+        <input 
+          type="email" 
+          placeholder="E-Mail" 
+          className="w-full p-3 mb-4 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500" 
+          onChange={e => setEmail(e.target.value)} 
+        />
+        <input 
+          type="password" 
+          placeholder="Passwort" 
+          className="w-full p-3 mb-8 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500" 
+          onChange={e => setPassword(e.target.value)} 
+        />
+        <div className="flex flex-col gap-3">
+          <button 
+            onClick={() => handleLogin('login')} 
+            disabled={loading}
+            className="w-full bg-blue-600 text-white p-3 rounded font-medium hover:bg-blue-700 transition-colors"
+          >
+            {loading ? 'Lädt...' : 'Login'}
+          </button>
+          <button 
+            onClick={() => handleLogin('signup')} 
+            disabled={loading}
+            className="w-full bg-white text-blue-600 border border-blue-600 p-3 rounded font-medium hover:bg-blue-50 transition-colors"
+          >
+            Registrieren
+          </button>
+        </div>
       </div>
     </div>
   );
