@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { supabase } from './supabaseClient'; // Vergiss nicht, diese Datei anzulegen!
+import { supabase } from './supabaseClient'; 
 
 // --- HILFSFUNKTIONEN ---
 const getLocalDateString = (date) => {
@@ -9,13 +9,16 @@ const getLocalDateString = (date) => {
   return `${year}-${month}-${day}`;
 };
 
-const getTwoWeekBlock = () => {
+// NEU: Nimmt jetzt einen "offsetWeeks" Parameter an, um in der Zeit zu reisen
+const getTwoWeekBlock = (offsetWeeks = 0) => {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   
   const dayOfWeek = today.getDay() || 7; 
   const startDate = new Date(today);
-  startDate.setDate(today.getDate() - (dayOfWeek - 1));
+  
+  // Startdatum berechnen: Gehe zum letzten Montag und addiere/subtrahiere die Wochen
+  startDate.setDate(today.getDate() - (dayOfWeek - 1) + (offsetWeeks * 7));
 
   const dates = [];
   for (let i = 0; i < 14; i++) {
@@ -35,7 +38,7 @@ const getTaskConfig = (task, blockStartDate) => {
   const currentYear = `${d.getFullYear()}`;
 
   switch (task.type) {
-    case 'daily': return { cells: 14, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
+    case 'daily': return { cells: 14, label: '', keyPrefix: `${task.id}-daily` }; 
     case 'weekly': return { cells: task.count * 2, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
     case 'monthly': return { cells: task.count, label: 'Dieser Monat', keyPrefix: `${task.id}-month-${currentMonth}` };
     case 'yearly': return { cells: task.count, label: 'Dieses Jahr', keyPrefix: `${task.id}-year-${currentYear}` };
@@ -45,60 +48,58 @@ const getTaskConfig = (task, blockStartDate) => {
 
 // --- HAUPT-KOMPONENTE ---
 export default function HabitTracker() {
-  // 1. Auth & Lade-States
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  // 2. Daten-States
-  const [block, setBlock] = useState(getTwoWeekBlock());
+  // NEU: State für die zeitliche Verschiebung
+  const [weekOffset, setWeekOffset] = useState(0);
+  const [block, setBlock] = useState(getTwoWeekBlock(0));
+  
   const [rooms, setRooms] = useState([]);
   const [cellStatus, setCellStatus] = useState({});
   const [log, setLog] = useState([]);
 
-  // 3. Formular-States
+  const [sortBy, setSortBy] = useState('room'); 
+
   const [newRoomName, setNewRoomName] = useState('Küche');
   const [newTaskName, setNewTaskName] = useState('');
   const [intervalType, setIntervalType] = useState('daily');
   const [intervalCount, setIntervalCount] = useState(1);
 
-  // --- DATENBANK & AUTH LOGIK ---
-  
   useEffect(() => {
-    // Check initial session
     supabase.auth.getSession().then(({ data: { session } }) => setSession(session));
-    // Listen for login/logout
     const { data: { subscription } } = supabase.auth.onAuthStateChange((_e, session) => setSession(session));
     return () => subscription.unsubscribe();
   }, []);
+
+  // Aktualisiert den Block, wenn der User die Pfeile drückt
+  useEffect(() => {
+    setBlock(getTwoWeekBlock(weekOffset));
+  }, [weekOffset]);
 
   useEffect(() => {
     if (session) fetchData();
   }, [session, block.startDateIso]);
 
-  // Aktualisiert das Datumsfenster regelmäßig
+  // Das stündliche Update respektiert nun auch den aktuellen Offset
   useEffect(() => {
-    const interval = setInterval(() => setBlock(getTwoWeekBlock()), 1000 * 60 * 60); 
+    const interval = setInterval(() => setBlock(getTwoWeekBlock(weekOffset)), 1000 * 60 * 60); 
     return () => clearInterval(interval);
-  }, []);
+  }, [weekOffset]);
 
   const fetchData = async () => {
     setLoading(true);
-    // Lade Räume mit ihren Tasks (Supabase verknüpft das automatisch durch den Foreign Key)
     const { data: roomsData } = await supabase.from('rooms').select('*, tasks(*)').eq('user_id', session.user.id);
-    
-    // Lade die Logs
     const { data: logsData } = await supabase.from('logs').select('*, tasks(name)');
 
     setRooms(roomsData || []);
 
-    // Rekonstruiere cellStatus aus der Datenbank
     const newCellStatus = {};
     if (logsData) {
       logsData.forEach(l => { newCellStatus[l.period_key] = l.status; });
     }
     setCellStatus(newCellStatus);
 
-    // Rekonstruiere das sichtbare Logbuch
     if (logsData) {
       const formattedLogs = logsData.map(l => ({
         id: l.id,
@@ -106,7 +107,7 @@ export default function HabitTracker() {
         taskName: l.tasks?.name || 'Gelöschte Aufgabe',
         periodKey: l.period_key,
         timestamp: new Date(l.created_at).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' })
-      })).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp)); // Neueste oben
+      })).sort((a, b) => new Date(b.timestamp) - new Date(a.timestamp));
       setLog(formattedLogs);
     }
     
@@ -117,17 +118,13 @@ export default function HabitTracker() {
     e.preventDefault();
     if (!newTaskName.trim() || !newRoomName.trim()) return;
 
-    // Suche existierenden Raum oder lege neuen an
     let roomId;
     const existingRoom = rooms.find(r => r.name.toLowerCase() === newRoomName.toLowerCase());
 
     if (existingRoom) {
       roomId = existingRoom.id;
     } else {
-      const { data: newRoom } = await supabase
-        .from('rooms')
-        .insert([{ name: newRoomName, user_id: session.user.id }])
-        .select().single();
+      const { data: newRoom } = await supabase.from('rooms').insert([{ name: newRoomName, user_id: session.user.id }]).select().single();
       if (newRoom) roomId = newRoom.id;
     }
 
@@ -139,7 +136,7 @@ export default function HabitTracker() {
         count: intervalType === 'daily' ? 1 : intervalCount
       }]);
       setNewTaskName('');
-      fetchData(); // Lädt die frischen Daten aus der Cloud
+      fetchData();
     }
   };
 
@@ -160,32 +157,46 @@ export default function HabitTracker() {
       else nextState = 'open';
     }
 
-    // Optimistisches UI-Update (damit es sich sofort schnell anfühlt, während die DB lädt)
     setCellStatus(prev => ({ ...prev, [cell.key]: nextState }));
 
     if (nextState === 'open') {
-      // Löschen
       await supabase.from('logs').delete().match({ task_id: task.id, period_key: cell.key });
     } else {
-      // Einfügen oder Aktualisieren (Upsert)
       await supabase.from('logs').upsert({
         task_id: task.id,
         period_key: cell.key,
         status: nextState
       }, { onConflict: 'task_id, period_key' }); 
     }
-    fetchData(); // Gleicht UI nochmal final mit der DB ab
+    fetchData();
   };
 
-  // --- RENDERING & UI-LOGIK ---
+  // --- RENDERING & DATENAUFBEREITUNG ---
 
   const getRowData = (task, config, blockDates) => {
     const todayIso = getLocalDateString(new Date());
     let missCount = 0;
     const cells = [];
 
+    if (task.type === 'daily') {
+      for (let i = 1; i <= 7; i++) {
+        const d = new Date(blockDates[0].iso);
+        d.setDate(d.getDate() - i);
+        const pastIso = getLocalDateString(d);
+        if (pastIso < todayIso) {
+          const pastKey = `${task.id}-daily-${pastIso}`;
+          const pastStatus = cellStatus[pastKey] || 'open';
+          if (pastStatus === 'done') break; 
+          missCount++; 
+        }
+      }
+    }
+
     for (let i = 0; i < config.cells; i++) {
-      const key = `${config.keyPrefix}-idx-${i}`;
+      const key = (task.type === 'daily' && blockDates[i]) 
+        ? `${task.id}-daily-${blockDates[i].iso}` 
+        : `${config.keyPrefix}-idx-${i}`;
+
       let rawStatus = cellStatus[key] || 'open';
       let effectiveStatus = rawStatus;
 
@@ -212,12 +223,12 @@ export default function HabitTracker() {
   };
 
   const getCellColor = (cell) => {
-    if (cell.effectiveStatus === 'done') return 'bg-green-500 hover:bg-green-600';
+    if (cell.effectiveStatus === 'done') return 'bg-green-500 hover:bg-green-600 border-green-600';
     if (cell.effectiveStatus === 'missed' || cell.cascadeLevel > 0) {
-      if (cell.cascadeLevel === 1) return 'bg-yellow-400 hover:bg-yellow-500';
-      return 'bg-red-500 hover:bg-red-600';
+      if (cell.cascadeLevel === 1) return 'bg-yellow-400 hover:bg-yellow-500 border-yellow-500';
+      return 'bg-red-500 hover:bg-red-600 border-red-600 text-white';
     }
-    return 'bg-white hover:bg-gray-100 text-gray-400';
+    return 'bg-white hover:bg-gray-100 text-gray-400 border-gray-300';
   };
 
   const getIntervalText = (task) => {
@@ -226,61 +237,106 @@ export default function HabitTracker() {
     return `${task.count}x pro ${typeNames[task.type]}`;
   };
 
-  // --- ZEIGE LOGIN-SCREEN WENN NICHT EINGELOGGT ---
+  // --- DATEN FLATTEN & SORTIEREN ---
+  
+  let allTasks = [];
+  rooms.forEach(r => {
+    (r.tasks || []).forEach(t => {
+      const config = getTaskConfig(t, block.startDateIso);
+      const cells = getRowData(t, config, block.dates);
+      const maxCascade = Math.max(0, ...cells.map(c => c.cascadeLevel));
+      
+      allTasks.push({ ...t, roomName: r.name, config, cells, maxCascade });
+    });
+  });
+
+  const frequentTasks = allTasks.filter(t => ['daily', 'weekly', 'monthly'].includes(t.type));
+  const rareTasks = allTasks.filter(t => t.type === 'yearly');
+
+  const sortTasks = (tasksList) => {
+    return tasksList.sort((a, b) => {
+      if (sortBy === 'urgency') {
+        if (b.maxCascade !== a.maxCascade) return b.maxCascade - a.maxCascade;
+        return a.roomName.localeCompare(b.roomName);
+      } else {
+        if (a.roomName !== b.roomName) return a.roomName.localeCompare(b.roomName);
+        return a.name.localeCompare(b.name);
+      }
+    });
+  };
+
+  const renderTaskList = (tasksList) => {
+    return sortTasks(tasksList).map(task => (
+      <div key={task.id} className="flex items-center p-3 mb-2 bg-white border border-gray-200 rounded-lg shadow-sm hover:shadow-md transition-shadow group">
+        
+        <div className="w-1/4 pr-4 flex items-center justify-between border-r border-gray-100 mr-4">
+          <div className="flex flex-col">
+            <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-0.5">{task.roomName}</span>
+            <span className="font-semibold text-gray-800 leading-tight">{task.name}</span>
+            <span className="text-[10px] text-gray-400 uppercase font-bold text-blue-500 mt-1">
+              {getIntervalText(task)}
+            </span>
+          </div>
+          <button
+            onClick={() => handleDeleteTask(task.id)}
+            className="text-red-300 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded hover:bg-red-50"
+            title="Aufgabe löschen"
+          >✕</button>
+        </div>
+        
+        <div className="w-3/4 flex gap-1">
+          {task.cells.map((cell) => (
+            <button
+              key={cell.index}
+              onClick={() => handleCellClick(task, cell)}
+              className={`
+                flex-1 h-10 rounded-md transition-all duration-200 shadow-sm border
+                flex items-center justify-center text-xs font-medium
+                ${getCellColor(cell)}
+              `}
+            >
+              {(task.type === 'monthly' || task.type === 'yearly') && cell.rawStatus !== 'done' && (
+                  <span>{cell.index + 1}. Mal</span>
+              )}
+            </button>
+          ))}
+        </div>
+      </div>
+    ));
+  };
+
   if (!session) return <AuthScreen />;
   if (loading && rooms.length === 0) return <div className="p-8 text-center text-gray-500">Lade Daten aus der Cloud...</div>;
 
   return (
-    <div className="p-8 max-w-6xl mx-auto font-sans">
+    <div className="p-8 max-w-6xl mx-auto font-sans relative">
       <div className="flex justify-between items-center mb-8">
         <h1 className="text-3xl font-bold text-gray-800">Cloud Tracker</h1>
         <div className="flex gap-4 items-center">
           <span className="text-sm text-gray-500">{session.user.email}</span>
-          <button 
-            onClick={() => supabase.auth.signOut()} 
-            className="bg-gray-200 text-gray-700 px-3 py-1 rounded text-sm hover:bg-gray-300"
-          >
+          <button onClick={() => supabase.auth.signOut()} className="bg-gray-200 text-gray-700 px-3 py-1 rounded text-sm hover:bg-gray-300">
             Ausloggen
           </button>
         </div>
       </div>
 
       <form onSubmit={handleAddTask} className="mb-8 p-5 bg-white border border-gray-200 rounded-lg shadow-sm flex flex-wrap gap-4 items-end">
+        {/* ... (Unverändertes Formular) ... */}
         <div className="flex-1 min-w-[150px]">
           <label className="block text-sm font-medium text-gray-700 mb-1">Raum</label>
-          <input 
-            type="text" 
-            value={newRoomName} 
-            onChange={(e) => setNewRoomName(e.target.value)}
-            className="w-full border border-gray-300 rounded-md p-2"
-          />
+          <input type="text" value={newRoomName} onChange={(e) => setNewRoomName(e.target.value)} className="w-full border border-gray-300 rounded-md p-2" />
         </div>
         <div className="flex-1 min-w-[200px]">
           <label className="block text-sm font-medium text-gray-700 mb-1">Aufgabe</label>
-          <input 
-            type="text" 
-            value={newTaskName} 
-            onChange={(e) => setNewTaskName(e.target.value)}
-            className="w-full border border-gray-300 rounded-md p-2"
-          />
+          <input type="text" value={newTaskName} onChange={(e) => setNewTaskName(e.target.value)} className="w-full border border-gray-300 rounded-md p-2" />
         </div>
-        
         <div>
           <label className="block text-sm font-medium text-gray-700 mb-1">Intervall</label>
           <div className="flex gap-2">
             {intervalType !== 'daily' && (
-              <input 
-                type="number" min="1" max="365"
-                value={intervalCount} 
-                onChange={(e) => setIntervalCount(Number(e.target.value))}
-                className="w-16 border border-gray-300 rounded-md p-2 text-center"
-              />
+              <input type="number" min="1" max="365" value={intervalCount} onChange={(e) => setIntervalCount(Number(e.target.value))} className="w-16 border border-gray-300 rounded-md p-2 text-center" />
             )}
-            <select 
-              value={intervalType} 
-              onChange={(e) => { setIntervalType(e.target.value); if (e.target.value === 'daily') setIntervalCount(1); }}
-              className="border border-gray-300 rounded-md p-2 bg-white"
-            >
+            <select value={intervalType} onChange={(e) => { setIntervalType(e.target.value); if (e.target.value === 'daily') setIntervalCount(1); }} className="border border-gray-300 rounded-md p-2 bg-white">
               <option value="daily">Täglich</option>
               <option value="weekly">n-mal pro Woche</option>
               <option value="monthly">n-mal pro Monat</option>
@@ -288,75 +344,74 @@ export default function HabitTracker() {
             </select>
           </div>
         </div>
-
-        <button type="submit" className="bg-blue-600 text-white px-6 py-2 rounded-md hover:bg-blue-700 h-[42px]">
-          Hinzufügen
-        </button>
+        <button type="submit" className="bg-blue-600 text-white px-6 py-2 rounded-md hover:bg-blue-700 h-[42px]">Hinzufügen</button>
       </form>
 
-      <div className="flex mb-2 pr-4">
-        <div className="w-1/4"></div>
-        <div className="w-3/4 flex gap-1">
+      {/* --- SORTIERUNG, NAVIGATION & KOPFZEILE --- */}
+      <div className="flex mb-4 relative">
+        <div className="w-1/4 pr-4 flex items-end gap-3 mr-4">
+          <div className="flex gap-2 bg-gray-100 p-1 rounded-lg border border-gray-200">
+            <button 
+              onClick={() => setSortBy('room')}
+              className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${sortBy === 'room' ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500 hover:text-gray-700'}`}
+            >Nach Raum</button>
+            <button 
+              onClick={() => setSortBy('urgency')}
+              className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${sortBy === 'urgency' ? 'bg-white shadow-sm text-red-600' : 'text-gray-500 hover:text-gray-700'}`}
+            >Nach Dringlichkeit</button>
+          </div>
+          
+          {/* Pfeil Links */}
+          <div className="flex flex-col items-center justify-end">
+            {weekOffset !== 0 && (
+               <button onClick={() => setWeekOffset(0)} className="text-[10px] text-blue-500 hover:underline mb-1 font-semibold tracking-wider uppercase">Heute</button>
+            )}
+            <button 
+              onClick={() => setWeekOffset(prev => prev - 1)} 
+              className="p-1.5 px-3 bg-white border border-gray-300 hover:bg-gray-50 rounded-md text-gray-600 shadow-sm transition-colors mb-[2px]" 
+              title="Eine Woche zurück"
+            >
+              ◀
+            </button>
+          </div>
+        </div>
+
+        {/* Datums-Leiste mit Pfeil Rechts */}
+        <div className="w-3/4 flex gap-1 items-end relative">
           {block.dates.map((d) => (
             <div key={d.iso} className="flex-1 text-center">
               <div className="text-xs font-bold text-gray-500">{d.display.split(' ')[0]}</div>
               <div className="text-[10px] text-gray-400">{d.display.split(' ')[1]}</div>
             </div>
           ))}
+          
+          {/* Pfeil Rechts (absolut positioniert, damit er das Grid nicht verschiebt) */}
+          <button 
+            onClick={() => setWeekOffset(prev => prev + 1)} 
+            className="absolute -right-10 bottom-0 p-1.5 px-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded transition-colors mb-2" 
+            title="Eine Woche vor"
+          >
+            ▶
+          </button>
         </div>
       </div>
 
-      {rooms.map(roomData => (
-        <div key={roomData.id} className="mb-8 bg-white border border-gray-200 rounded-lg overflow-hidden shadow-sm">
-          <div className="bg-gray-800 text-white p-3 font-semibold text-lg">
-            {roomData.name}
-          </div>
-          
-          <div className="p-5">
-            {roomData.tasks && roomData.tasks.map(task => {
-              const config = getTaskConfig(task, block.startDateIso);
-              const rowCells = getRowData(task, config, block.dates);
+      {/* --- REGELMÄßIGE AUFGABEN --- */}
+      <div className="mb-12">
+        {renderTaskList(frequentTasks)}
+      </div>
 
-              return (
-                <div key={task.id} className="flex items-center mb-3 last:mb-0 border-b border-gray-100 pb-3 last:border-0 last:pb-0 group">
-                  <div className="w-1/4 pr-4 flex items-center justify-between">
-                    <div className="flex flex-col">
-                      <span className="font-medium text-gray-700">{task.name}</span>
-                      <span className="text-[10px] text-gray-400 uppercase font-bold text-blue-500">
-                        {getIntervalText(task)}
-                      </span>
-                    </div>
-                    <button
-                      onClick={() => handleDeleteTask(task.id)}
-                      className="text-red-300 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded hover:bg-red-50"
-                      title="Aufgabe löschen"
-                    >✕</button>
-                  </div>
-                  
-                  <div className="w-3/4 flex gap-1">
-                    {rowCells.map((cell) => (
-                      <button
-                        key={cell.index}
-                        onClick={() => handleCellClick(task, cell)}
-                        className={`
-                          flex-1 h-10 rounded-md transition-all duration-200 shadow-sm border border-gray-300
-                          flex items-center justify-center text-xs font-medium
-                          ${getCellColor(cell)}
-                        `}
-                      >
-                        {(task.type === 'monthly' || task.type === 'yearly') && cell.rawStatus !== 'done' && (
-                           <span>{cell.index + 1}. Mal ({config.label})</span>
-                        )}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              );
-            })}
-          </div>
+      {/* --- SELTENE AUFGABEN (Jährlich) --- */}
+      {rareTasks.length > 0 && (
+        <div className="mt-12 bg-gray-50 p-6 rounded-xl border border-gray-200">
+          <h2 className="text-lg font-bold mb-4 text-gray-600 flex items-center gap-2">
+            <span>Langzeit-Aufgaben (Seltener als monatlich)</span>
+          </h2>
+          {renderTaskList(rareTasks)}
         </div>
-      ))}
+      )}
 
+      {/* --- LOGBUCH --- */}
       <div className="mt-12 bg-white border border-gray-200 rounded-lg p-5 shadow-sm">
         <h2 className="text-xl font-bold mb-4 text-gray-800">Aktivitäten-Log</h2>
         {log.length === 0 ? (
@@ -376,7 +431,6 @@ export default function HabitTracker() {
   );
 }
 
-// --- EINFACHER LOGIN-SCREEN ---
 function AuthScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -389,7 +443,7 @@ function AuthScreen() {
       : await supabase.auth.signUp({ email, password });
       
     if (error) alert(error.message);
-    else if (type === 'signup') alert("Registrierung erfolgreich! Bitte prüfe deine E-Mails (falls in Supabase aktiviert) oder logge dich direkt ein.");
+    else if (type === 'signup') alert("Registrierung erfolgreich! Bitte prüfe deine E-Mails.");
     setLoading(false);
   };
 
@@ -397,33 +451,11 @@ function AuthScreen() {
     <div className="flex flex-col items-center justify-center min-h-screen bg-gray-100 font-sans">
       <div className="p-8 bg-white shadow-xl rounded-lg w-full max-w-sm">
         <h2 className="text-3xl font-bold mb-8 text-center text-gray-800">Habit Tracker</h2>
-        <input 
-          type="email" 
-          placeholder="E-Mail" 
-          className="w-full p-3 mb-4 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500" 
-          onChange={e => setEmail(e.target.value)} 
-        />
-        <input 
-          type="password" 
-          placeholder="Passwort" 
-          className="w-full p-3 mb-8 border border-gray-300 rounded focus:outline-none focus:ring-2 focus:ring-blue-500" 
-          onChange={e => setPassword(e.target.value)} 
-        />
+        <input type="email" placeholder="E-Mail" className="w-full p-3 mb-4 border border-gray-300 rounded" onChange={e => setEmail(e.target.value)} />
+        <input type="password" placeholder="Passwort" className="w-full p-3 mb-8 border border-gray-300 rounded" onChange={e => setPassword(e.target.value)} />
         <div className="flex flex-col gap-3">
-          <button 
-            onClick={() => handleLogin('login')} 
-            disabled={loading}
-            className="w-full bg-blue-600 text-white p-3 rounded font-medium hover:bg-blue-700 transition-colors"
-          >
-            {loading ? 'Lädt...' : 'Login'}
-          </button>
-          <button 
-            onClick={() => handleLogin('signup')} 
-            disabled={loading}
-            className="w-full bg-white text-blue-600 border border-blue-600 p-3 rounded font-medium hover:bg-blue-50 transition-colors"
-          >
-            Registrieren
-          </button>
+          <button onClick={() => handleLogin('login')} disabled={loading} className="w-full bg-blue-600 text-white p-3 rounded hover:bg-blue-700">{loading ? 'Lädt...' : 'Login'}</button>
+          <button onClick={() => handleLogin('signup')} disabled={loading} className="w-full bg-white text-blue-600 border border-blue-600 p-3 rounded hover:bg-blue-50">Registrieren</button>
         </div>
       </div>
     </div>
