@@ -173,52 +173,89 @@ export default function HabitTracker() {
 
   // --- RENDERING & DATENAUFBEREITUNG ---
 
-  const getRowData = (task, config, blockDates) => {
-    const todayIso = getLocalDateString(new Date());
-    let missCount = 0;
-    const cells = [];
+const getRowData = (task, config, blockDates) => {
+    const today = new Date();
+    const todayIso = getLocalDateString(today);
+    
+    // --- NEU: Kugelsichere Startdatum-Berechnung für alle Monate und Jahre ---
+    // Hilfsfunktion, um Zeitzonen-Probleme beim Parsen von "YYYY-MM-DD" zu vermeiden
+    const getLocalStart = (isoString) => {
+      if (!isoString) return new Date();
+      const [y, m, d] = isoString.split('-').map(Number);
+      return new Date(y, m - 1, d);
+    };
 
-    if (task.type === 'daily') {
-      for (let i = 1; i <= 7; i++) {
-        const d = new Date(blockDates[0].iso);
-        d.setDate(d.getDate() - i);
-        const pastIso = getLocalDateString(d);
-        if (pastIso < todayIso) {
-          const pastKey = `${task.id}-daily-${pastIso}`;
-          const pastStatus = cellStatus[pastKey] || 'open';
-          if (pastStatus === 'done') break; 
-          missCount++; 
-        }
-      }
+    let blockStart;
+    if (task.type === 'monthly') {
+      // Extrahiert Jahr und Monat sicher aus dem Key (z.B. "123-month-2026-04")
+      const parts = config.keyPrefix.split('-');
+      const year = parseInt(parts[parts.length - 2], 10);
+      const month = parseInt(parts[parts.length - 1], 10) - 1; // 0-basiert
+      blockStart = new Date(year, month, 1);
+    } else if (task.type === 'yearly') {
+      const parts = config.keyPrefix.split('-');
+      const year = parseInt(parts[parts.length - 1], 10);
+      blockStart = new Date(year, 0, 1);
+    } else {
+      blockStart = getLocalStart(blockDates[0].iso);
     }
 
+    const diffTime = today.getTime() - blockStart.getTime();
+    const daysPassed = Math.max(0, diffTime / (1000 * 60 * 60 * 24));
+    
+    const intervalDays = { weekly: 7, monthly: 30, yearly: 365 }[task.type] || 7;
+
+    let missCount = 0; 
+    const cells = [];
+    let prevColor = 'white'; 
+
     for (let i = 0; i < config.cells; i++) {
-      const key = (task.type === 'daily' && blockDates[i]) 
+      const isDaily = task.type === 'daily';
+      const key = (isDaily && blockDates[i]) 
         ? `${task.id}-daily-${blockDates[i].iso}` 
         : `${config.keyPrefix}-idx-${i}`;
 
       let rawStatus = cellStatus[key] || 'open';
       let effectiveStatus = rawStatus;
+      let cascadeLevel = 0;
+      let currentColor = 'white';
 
-      if (task.type === 'daily' && blockDates[i]) {
-        const cellDate = blockDates[i].iso;
-        if (cellDate < todayIso && rawStatus !== 'done') {
+      if (rawStatus === 'done') {
+        currentColor = 'green';
+        missCount = 0; 
+      } 
+      // TÄGLICHE AUFGABEN
+      else if (isDaily && blockDates[i]) {
+        // NEU: Bezieht manuelle 'missed' Klicks bei täglichen Aufgaben ein
+        if (blockDates[i].iso < todayIso || rawStatus === 'missed') {
           effectiveStatus = 'missed';
+          missCount++;
+          cascadeLevel = missCount;
+          currentColor = cascadeLevel === 1 ? 'yellow' : 'red';
+        }
+      }
+      // N-MAL AUFGABEN
+      else {
+        const idealDeadline = (i + 1) * (intervalDays / task.count);
+
+        // NEU: Zelle wird gemahnt, wenn die Zeit abgelaufen ist ODER wenn sie manuell verpasst wurde
+        if (daysPassed > idealDeadline || rawStatus === 'missed') {
+          effectiveStatus = 'missed';
+          
+          if (prevColor === 'green' || prevColor === 'white') {
+            cascadeLevel = 1; 
+            currentColor = 'yellow';
+          } else {
+            cascadeLevel = 2; 
+            currentColor = 'red';
+          }
         }
       }
 
-      let cascadeLevel = 0;
-      if (effectiveStatus === 'done') {
-        missCount = 0;
-      } else if (effectiveStatus === 'missed' || (effectiveStatus === 'open' && missCount > 0)) {
-        missCount++;
-        cascadeLevel = missCount;
-      } else {
-        missCount = 0;
-      }
-
       cells.push({ index: i, key, rawStatus, effectiveStatus, cascadeLevel });
+      prevColor = currentColor;
     }
+    
     return cells;
   };
 
@@ -347,9 +384,8 @@ export default function HabitTracker() {
         <button type="submit" className="bg-blue-600 text-white px-6 py-2 rounded-md hover:bg-blue-700 h-[42px]">Hinzufügen</button>
       </form>
 
-      {/* --- SORTIERUNG, NAVIGATION & KOPFZEILE --- */}
-      <div className="flex mb-4 relative">
-        <div className="w-1/4 pr-4 flex items-end gap-3 mr-4">
+{/* --- SORTIERUNG, NAVIGATION & KOPFZEILE --- */}
+<div className="flex mb-4 relative sticky top-0 z-10 bg-white py-4 border-b border-gray-100 shadow-sm -mx-4 px-4">      <div className="w-1/4 pr-4 flex items-end gap-3 mr-4">
           <div className="flex gap-2 bg-gray-100 p-1 rounded-lg border border-gray-200">
             <button 
               onClick={() => setSortBy('room')}
