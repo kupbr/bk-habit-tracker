@@ -9,19 +9,34 @@ const getLocalDateString = (date) => {
   return `${year}-${month}-${day}`;
 };
 
-// NEU: Nimmt jetzt einen "offsetWeeks" Parameter an, um in der Zeit zu reisen
-const getTwoWeekBlock = (offsetWeeks = 0) => {
+// Generiert einen bombensicheren String für Kalenderwochen und Monate
+const getAbsolutePeriodString = (date, type) => {
+  if (type === 'monthly') return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`;
+  if (type === 'yearly') return `${date.getFullYear()}`;
+  if (type === 'weekly') {
+    // ISO-Kalenderwoche berechnen (z.B. "2026-W18")
+    const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+    const dayNum = d.getUTCDay() || 7;
+    d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+    const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+    const weekNo = Math.ceil((((d - yearStart) / 86400000) + 1) / 7);
+    return `${d.getUTCFullYear()}-W${String(weekNo).padStart(2, '0')}`;
+  }
+  return getLocalDateString(date);
+};
+
+// Generiert exakt 7 Tage (1 Woche)
+const getWeekBlock = (offsetWeeks = 0) => {
   const today = new Date();
   today.setHours(0, 0, 0, 0);
   
   const dayOfWeek = today.getDay() || 7; 
   const startDate = new Date(today);
   
-  // Startdatum berechnen: Gehe zum letzten Montag und addiere/subtrahiere die Wochen
   startDate.setDate(today.getDate() - (dayOfWeek - 1) + (offsetWeeks * 7));
 
   const dates = [];
-  for (let i = 0; i < 14; i++) {
+  for (let i = 0; i < 7; i++) { 
     const d = new Date(startDate);
     d.setDate(startDate.getDate() + i);
     const isoDate = getLocalDateString(d); 
@@ -38,11 +53,11 @@ const getTaskConfig = (task, blockStartDate) => {
   const currentYear = `${d.getFullYear()}`;
 
   switch (task.type) {
-    case 'daily': return { cells: 14, label: '', keyPrefix: `${task.id}-daily` }; 
-    case 'weekly': return { cells: task.count * 2, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
+    case 'daily': return { cells: 7, label: '', keyPrefix: `${task.id}-daily` }; 
+    case 'weekly': return { cells: task.count, label: '', keyPrefix: `${task.id}-weekly` }; 
     case 'monthly': return { cells: task.count, label: 'Dieser Monat', keyPrefix: `${task.id}-month-${currentMonth}` };
     case 'yearly': return { cells: task.count, label: 'Dieses Jahr', keyPrefix: `${task.id}-year-${currentYear}` };
-    default: return { cells: 14, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
+    default: return { cells: 7, label: '', keyPrefix: `${task.id}-${blockStartDate}` };
   }
 };
 
@@ -51,9 +66,8 @@ export default function HabitTracker() {
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  // NEU: State für die zeitliche Verschiebung
   const [weekOffset, setWeekOffset] = useState(0);
-  const [block, setBlock] = useState(getTwoWeekBlock(0));
+  const [block, setBlock] = useState(getWeekBlock(0));
   
   const [rooms, setRooms] = useState([]);
   const [cellStatus, setCellStatus] = useState({});
@@ -72,25 +86,23 @@ export default function HabitTracker() {
     return () => subscription.unsubscribe();
   }, []);
 
-  // Aktualisiert den Block, wenn der User die Pfeile drückt
   useEffect(() => {
-    setBlock(getTwoWeekBlock(weekOffset));
+    setBlock(getWeekBlock(weekOffset));
   }, [weekOffset]);
 
   useEffect(() => {
     if (session) fetchData();
   }, [session, block.startDateIso]);
 
-  // Das stündliche Update respektiert nun auch den aktuellen Offset
   useEffect(() => {
-    const interval = setInterval(() => setBlock(getTwoWeekBlock(weekOffset)), 1000 * 60 * 60); 
+    const interval = setInterval(() => setBlock(getWeekBlock(weekOffset)), 1000 * 60 * 60); 
     return () => clearInterval(interval);
   }, [weekOffset]);
 
   const fetchData = async () => {
     setLoading(true);
     const { data: roomsData } = await supabase.from('rooms').select('*, tasks(*)').eq('user_id', session.user.id);
-    const { data: logsData } = await supabase.from('logs').select('*, tasks(name)');
+    const { data: logsData } = await supabase.from('logs').select('*, tasks(name)').eq('user_id', session.user.id);
 
     setRooms(roomsData || []);
 
@@ -130,6 +142,7 @@ export default function HabitTracker() {
 
     if (roomId) {
       await supabase.from('tasks').insert([{
+        user_id: session.user.id,
         room_id: roomId,
         name: newTaskName,
         type: intervalType,
@@ -160,9 +173,10 @@ export default function HabitTracker() {
     setCellStatus(prev => ({ ...prev, [cell.key]: nextState }));
 
     if (nextState === 'open') {
-      await supabase.from('logs').delete().match({ task_id: task.id, period_key: cell.key });
+      await supabase.from('logs').delete().match({ task_id: task.id, period_key: cell.key, user_id: session.user.id });
     } else {
       await supabase.from('logs').upsert({
+        user_id: session.user.id,
         task_id: task.id,
         period_key: cell.key,
         status: nextState
@@ -172,91 +186,121 @@ export default function HabitTracker() {
   };
 
   // --- RENDERING & DATENAUFBEREITUNG ---
-
-const getRowData = (task, config, blockDates) => {
+  const getRowData = (task, config, blockDates) => {
     const today = new Date();
     const todayIso = getLocalDateString(today);
     
-    // --- NEU: Kugelsichere Startdatum-Berechnung für alle Monate und Jahre ---
-    // Hilfsfunktion, um Zeitzonen-Probleme beim Parsen von "YYYY-MM-DD" zu vermeiden
-    const getLocalStart = (isoString) => {
-      if (!isoString) return new Date();
-      const [y, m, d] = isoString.split('-').map(Number);
-      return new Date(y, m - 1, d);
-    };
-
-    let blockStart;
-    if (task.type === 'monthly') {
-      // Extrahiert Jahr und Monat sicher aus dem Key (z.B. "123-month-2026-04")
-      const parts = config.keyPrefix.split('-');
-      const year = parseInt(parts[parts.length - 2], 10);
-      const month = parseInt(parts[parts.length - 1], 10) - 1; // 0-basiert
-      blockStart = new Date(year, month, 1);
-    } else if (task.type === 'yearly') {
-      const parts = config.keyPrefix.split('-');
-      const year = parseInt(parts[parts.length - 1], 10);
-      blockStart = new Date(year, 0, 1);
+    let slots = [];
+    
+    if (task.type === 'daily') {
+      // Unsichtbare Vergangenheit auswerten
+      for(let i = 2; i >= 1; i--) {
+        let d = new Date(blockDates[0].iso);
+        d.setDate(d.getDate() - i);
+        slots.push({ rendered: false, key: `${task.id}-daily-${getLocalDateString(d)}`, isExpired: getLocalDateString(d) < todayIso });
+      }
+      // Sichtbare 7 Tage auswerten
+      for(let i = 0; i < 7; i++) {
+        let d = new Date(blockDates[i].iso);
+        slots.push({ rendered: true, index: i, key: `${task.id}-daily-${blockDates[i].iso}`, isExpired: getLocalDateString(d) < todayIso });
+      }
     } else {
-      blockStart = getLocalStart(blockDates[0].iso);
+      const intervalDays = { weekly: 7, monthly: 30, yearly: 365 }[task.type];
+      
+      let currentPeriodStart = new Date(blockDates[0].iso);
+      let prevPeriodStart = new Date(currentPeriodStart);
+      
+      if (task.type === 'monthly') {
+        currentPeriodStart.setDate(1);
+        prevPeriodStart = new Date(currentPeriodStart.getFullYear(), currentPeriodStart.getMonth() - 1, 1);
+      } else if (task.type === 'yearly') {
+        currentPeriodStart.setMonth(0, 1);
+        prevPeriodStart = new Date(currentPeriodStart.getFullYear() - 1, 0, 1);
+      } else if (task.type === 'weekly') {
+        const dayOfWeek = currentPeriodStart.getDay() || 7;
+        currentPeriodStart.setDate(currentPeriodStart.getDate() - (dayOfWeek - 1));
+        prevPeriodStart.setDate(currentPeriodStart.getDate() - 7);
+      }
+
+      const pushPeriodSlots = (periodStart, isRendered) => {
+        const periodStr = getAbsolutePeriodString(periodStart, task.type);
+        const daysPassed = (today.getTime() - periodStart.getTime()) / (1000 * 60 * 60 * 24);
+        
+        for(let i = 0; i < task.count; i++) {
+          const idealDeadline = (i + 1) * (intervalDays / task.count);
+          slots.push({
+            rendered: isRendered,
+            index: isRendered ? slots.filter(s => s.rendered).length : -1,
+            key: `${task.id}-${task.type}-${periodStr}-idx-${i}`,
+            isExpired: daysPassed > idealDeadline
+          });
+        }
+      };
+
+      // 1. Vergangene Periode auswerten (unsichtbar)
+      pushPeriodSlots(prevPeriodStart, false);
+      // 2. Aktuelle Periode auswerten (sichtbar)
+      pushPeriodSlots(currentPeriodStart, true);
     }
 
-    const diffTime = today.getTime() - blockStart.getTime();
-    const daysPassed = Math.max(0, diffTime / (1000 * 60 * 60 * 24));
+    // --- DIE KASKADE ---
+    let prevColor = 'white';
+    let cellsToRender = [];
     
-    const intervalDays = { weekly: 7, monthly: 30, yearly: 365 }[task.type] || 7;
+    // Wir merken uns, ob wir auf unserem Weg durch die Zeit die "Gegenwart" schon erreicht haben.
+    let activeSlotFound = false; 
 
-    let missCount = 0; 
-    const cells = [];
-    let prevColor = 'white'; 
-
-    for (let i = 0; i < config.cells; i++) {
-      const isDaily = task.type === 'daily';
-      const key = (isDaily && blockDates[i]) 
-        ? `${task.id}-daily-${blockDates[i].iso}` 
-        : `${config.keyPrefix}-idx-${i}`;
-
-      let rawStatus = cellStatus[key] || 'open';
+    slots.forEach(slot => {
+      let rawStatus = cellStatus[slot.key] || 'open';
       let effectiveStatus = rawStatus;
       let cascadeLevel = 0;
       let currentColor = 'white';
 
+      // Identifiziere die Gegenwart: Der allererste Slot, dessen Frist NOCH NICHT abgelaufen ist.
+      let isCurrentSlot = false;
+      if (!slot.isExpired && !activeSlotFound) {
+        isCurrentSlot = true;
+        activeSlotFound = true; 
+      }
+      
+      // Alle un-abgelaufenen Slots, die danach kommen, sind echte Zukunft.
+      let isFutureSlot = !slot.isExpired && !isCurrentSlot;
+
       if (rawStatus === 'done') {
         currentColor = 'green';
-        missCount = 0; 
-      } 
-      // TÄGLICHE AUFGABEN
-      else if (isDaily && blockDates[i]) {
-        // NEU: Bezieht manuelle 'missed' Klicks bei täglichen Aufgaben ein
-        if (blockDates[i].iso < todayIso || rawStatus === 'missed') {
-          effectiveStatus = 'missed';
-          missCount++;
-          cascadeLevel = missCount;
-          currentColor = cascadeLevel === 1 ? 'yellow' : 'red';
-        }
-      }
-      // N-MAL AUFGABEN
-      else {
-        const idealDeadline = (i + 1) * (intervalDays / task.count);
+      } else {
+        const inheritedBad = (prevColor === 'yellow' || prevColor === 'red');
 
-        // NEU: Zelle wird gemahnt, wenn die Zeit abgelaufen ist ODER wenn sie manuell verpasst wurde
-        if (daysPassed > idealDeadline || rawStatus === 'missed') {
+        // Die Zelle wird zur Warnung, wenn:
+        // - Die Zeit abgelaufen ist (Vergangenheit)
+        // - Sie manuell auf "verpasst" geklickt wurde
+        // - Sie die AKTUELLE Zelle ist und der Vorgänger einen Rückstand hatte!
+        if (slot.isExpired || rawStatus === 'missed' || (isCurrentSlot && inheritedBad)) {
           effectiveStatus = 'missed';
           
           if (prevColor === 'green' || prevColor === 'white') {
-            cascadeLevel = 1; 
+            cascadeLevel = 1;
             currentColor = 'yellow';
           } else {
-            cascadeLevel = 2; 
+            cascadeLevel = 2;
             currentColor = 'red';
           }
+        } 
+        // Die Zukunft bleibt verschont (Weiß), damit nicht alles rot wird
+        else if (isFutureSlot) {
+          effectiveStatus = 'open';
+          currentColor = 'white';
         }
       }
 
-      cells.push({ index: i, key, rawStatus, effectiveStatus, cascadeLevel });
+      if (slot.rendered) {
+        cellsToRender.push({ index: slot.index, key: slot.key, rawStatus, effectiveStatus, cascadeLevel });
+      }
+      
       prevColor = currentColor;
-    }
-    
-    return cells;
+    });
+
+    return cellsToRender;
   };
 
   const getCellColor = (cell) => {
@@ -275,7 +319,6 @@ const getRowData = (task, config, blockDates) => {
   };
 
   // --- DATEN FLATTEN & SORTIEREN ---
-  
   let allTasks = [];
   rooms.forEach(r => {
     (r.tasks || []).forEach(t => {
@@ -324,7 +367,7 @@ const getRowData = (task, config, blockDates) => {
         <div className="w-3/4 flex gap-1">
           {task.cells.map((cell) => (
             <button
-              key={cell.index}
+              key={cell.key}
               onClick={() => handleCellClick(task, cell)}
               className={`
                 flex-1 h-10 rounded-md transition-all duration-200 shadow-sm border
@@ -358,7 +401,6 @@ const getRowData = (task, config, blockDates) => {
       </div>
 
       <form onSubmit={handleAddTask} className="mb-8 p-5 bg-white border border-gray-200 rounded-lg shadow-sm flex flex-wrap gap-4 items-end">
-        {/* ... (Unverändertes Formular) ... */}
         <div className="flex-1 min-w-[150px]">
           <label className="block text-sm font-medium text-gray-700 mb-1">Raum</label>
           <input type="text" value={newRoomName} onChange={(e) => setNewRoomName(e.target.value)} className="w-full border border-gray-300 rounded-md p-2" />
@@ -384,8 +426,9 @@ const getRowData = (task, config, blockDates) => {
         <button type="submit" className="bg-blue-600 text-white px-6 py-2 rounded-md hover:bg-blue-700 h-[42px]">Hinzufügen</button>
       </form>
 
-{/* --- SORTIERUNG, NAVIGATION & KOPFZEILE --- */}
-<div className="flex mb-4 relative sticky top-0 z-10 bg-white py-4 border-b border-gray-100 shadow-sm -mx-4 px-4">      <div className="w-1/4 pr-4 flex items-end gap-3 mr-4">
+      {/* --- SORTIERUNG, NAVIGATION & KOPFZEILE --- */}
+      <div className="flex mb-4 relative sticky top-0 z-10 bg-white py-4 border-b border-gray-100 shadow-sm -mx-4 px-4">
+        <div className="w-1/4 pr-4 flex items-end gap-3 mr-4">
           <div className="flex gap-2 bg-gray-100 p-1 rounded-lg border border-gray-200">
             <button 
               onClick={() => setSortBy('room')}
@@ -397,7 +440,6 @@ const getRowData = (task, config, blockDates) => {
             >Nach Dringlichkeit</button>
           </div>
           
-          {/* Pfeil Links */}
           <div className="flex flex-col items-center justify-end">
             {weekOffset !== 0 && (
                <button onClick={() => setWeekOffset(0)} className="text-[10px] text-blue-500 hover:underline mb-1 font-semibold tracking-wider uppercase">Heute</button>
@@ -412,7 +454,6 @@ const getRowData = (task, config, blockDates) => {
           </div>
         </div>
 
-        {/* Datums-Leiste mit Pfeil Rechts */}
         <div className="w-3/4 flex gap-1 items-end relative">
           {block.dates.map((d) => (
             <div key={d.iso} className="flex-1 text-center">
@@ -421,7 +462,6 @@ const getRowData = (task, config, blockDates) => {
             </div>
           ))}
           
-          {/* Pfeil Rechts (absolut positioniert, damit er das Grid nicht verschiebt) */}
           <button 
             onClick={() => setWeekOffset(prev => prev + 1)} 
             className="absolute -right-10 bottom-0 p-1.5 px-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded transition-colors mb-2" 
@@ -432,12 +472,10 @@ const getRowData = (task, config, blockDates) => {
         </div>
       </div>
 
-      {/* --- REGELMÄßIGE AUFGABEN --- */}
       <div className="mb-12">
         {renderTaskList(frequentTasks)}
       </div>
 
-      {/* --- SELTENE AUFGABEN (Jährlich) --- */}
       {rareTasks.length > 0 && (
         <div className="mt-12 bg-gray-50 p-6 rounded-xl border border-gray-200">
           <h2 className="text-lg font-bold mb-4 text-gray-600 flex items-center gap-2">
@@ -447,7 +485,6 @@ const getRowData = (task, config, blockDates) => {
         </div>
       )}
 
-      {/* --- LOGBUCH --- */}
       <div className="mt-12 bg-white border border-gray-200 rounded-lg p-5 shadow-sm">
         <h2 className="text-xl font-bold mb-4 text-gray-800">Aktivitäten-Log</h2>
         {log.length === 0 ? (
@@ -496,4 +533,4 @@ function AuthScreen() {
       </div>
     </div>
   );
-}
+} 
