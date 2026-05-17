@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { supabase } from './supabaseClient'; 
 
-// --- HILFSFUNKTIONEN (Unverändert) ---
+// --- HILFSFUNKTIONEN ---
 const getLocalDateString = (date) => {
   const year = date.getFullYear();
   const month = String(date.getMonth() + 1).padStart(2, '0');
@@ -63,7 +63,7 @@ export default function HabitTracker() {
   const [session, setSession] = useState(null);
   const [loading, setLoading] = useState(true);
 
-  // Bereichs-State
+  // Bereichs-States
   const [areas, setAreas] = useState([]);
   const [currentAreaIndex, setCurrentAreaIndex] = useState(0);
   const [showAreaConfig, setShowAreaConfig] = useState(false);
@@ -109,28 +109,15 @@ export default function HabitTracker() {
     const { data: areasData } = await supabase.from('areas').select('*').eq('user_id', session.user.id).order('created_at', { ascending: true });
     let currentAreas = areasData || [];
 
-    // Fallback: Wenn noch kein Bereich existiert, lege "Haushalt" an
     if (currentAreas.length === 0) {
       const { data: newArea } = await supabase.from('areas').insert([{ name: 'Haushalt', user_id: session.user.id }]).select().single();
       if (newArea) currentAreas = [newArea];
     }
     setAreas(currentAreas);
 
-  // 2. Räume und Logs laden (UPDATE: Wir laden jetzt die verknüpften Räume gleich mit!)
+    // 2. Räume und tief verschachtelte Logs laden
     const { data: roomsData } = await supabase.from('rooms').select('*, tasks(*)').eq('user_id', session.user.id);
-    
-    // Die Select-Abfrage ist jetzt tiefer verschachtelt: logs -> tasks -> rooms
-    const { data: logsData } = await supabase.from('logs')
-      .select(`
-        *,
-        tasks (
-          name,
-          rooms (
-            name
-          )
-        )
-      `)
-      .eq('user_id', session.user.id);
+    const { data: logsData } = await supabase.from('logs').select('*, tasks(name, rooms(name))').eq('user_id', session.user.id);
 
     setRooms(roomsData || []);
 
@@ -140,11 +127,10 @@ export default function HabitTracker() {
     }
     setCellStatus(newCellStatus);
 
-   if (logsData) {
+    if (logsData) {
       const formattedLogs = logsData
         .filter(l => l.status === 'done') 
-        // FIX: Wir sortieren zuerst nach dem echten Computer-Datum (absteigend = b - a)
-        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at))
+        .sort((a, b) => new Date(b.created_at) - new Date(a.created_at)) // Sortierung vor dem String-Mapping
         .map(l => {
           const roomName = l.tasks?.rooms?.name;
           const taskName = l.tasks?.name || 'Gelöschte Aufgabe';
@@ -155,7 +141,6 @@ export default function HabitTracker() {
             taskId: l.task_id,
             taskName: displayString, 
             periodKey: l.period_key,
-            // Danach machen wir das Datum erst "hübsch" für die Anzeige
             timestamp: new Date(l.created_at).toLocaleString('de-DE', { dateStyle: 'medium', timeStyle: 'short' })
           };
         });
@@ -178,7 +163,7 @@ export default function HabitTracker() {
   };
 
   const handleDeleteArea = async (areaId) => {
-    if (!window.confirm("Achtung: Dies löscht den Bereich! (Räume und Aufgaben bleiben derzeit als Waisen in der DB, wenn nicht anders konfiguriert). Wirklich löschen?")) return;
+    if (!window.confirm("Achtung: Dies löscht den Bereich! Wirklich löschen?")) return;
     await supabase.from('areas').delete().eq('id', areaId);
     if (currentAreaIndex > 0) setCurrentAreaIndex(currentAreaIndex - 1);
     fetchData();
@@ -190,19 +175,16 @@ export default function HabitTracker() {
     if (!newTaskName.trim() || !newRoomName.trim() || !activeArea) return;
 
     let roomId;
-    // Wir suchen nur in Räumen, die zum aktuellen Bereich gehören
     const existingRoom = rooms.find(r => r.name.toLowerCase() === newRoomName.toLowerCase() && r.area_id === activeArea.id);
 
     if (existingRoom) {
       roomId = existingRoom.id;
     } else {
-      // Neuer Raum wird dem aktuellen Bereich zugeordnet
       const { data: newRoom } = await supabase.from('rooms').insert([{ 
         name: newRoomName, 
         user_id: session.user.id,
         area_id: activeArea.id 
       }]).select().single();
-      
       if (newRoom) roomId = newRoom.id;
     }
 
@@ -251,7 +233,7 @@ export default function HabitTracker() {
     fetchData();
   };
 
-  // --- RENDERING & DATENAUFBEREITUNG (Weitgehend unverändert, bis auf Filter) ---
+  // --- RENDERING & DATENAUFBEREITUNG ---
   const getRowData = (task, config, blockDates) => {
     const today = new Date();
     const todayIso = getLocalDateString(today);
@@ -356,13 +338,11 @@ export default function HabitTracker() {
   const getIntervalText = (task) => {
     if (task.type === 'daily') return 'Täglich';
     const typeNames = { weekly: 'Woche', monthly: 'Monat', yearly: 'Jahr' };
-    return `${task.count}x pro ${typeNames[task.type]}`;
+    return `${task.count}x / ${typeNames[task.type]}`;
   };
 
-  // --- DATEN FLATTEN, FILTERN & SORTIEREN ---
+  // --- DATA FLATTEN & RESPONSIVE FILTER ---
   let allTasks = [];
-  
-  // NUR Räume des aktuell ausgewählten Bereichs verarbeiten!
   const activeRooms = rooms.filter(r => r.area_id === activeArea?.id);
 
   activeRooms.forEach(r => {
@@ -392,30 +372,32 @@ export default function HabitTracker() {
 
   const renderTaskList = (tasksList) => {
     return sortTasks(tasksList).map(task => (
-      <div key={task.id} className="flex items-center p-3 mb-2 bg-white border border-gray-200 rounded-lg shadow-sm hover:shadow-md transition-shadow group">
-        <div className="w-1/4 pr-4 flex items-center justify-between border-r border-gray-100 mr-4">
+      <div key={task.id} className="flex flex-col md:flex-row md:items-center p-2 sm:p-3 mb-2 bg-white border border-gray-200 rounded-lg shadow-sm hover:shadow-md transition-shadow group gap-2 md:gap-0">
+        
+        {/* Mobile & PC optimierte linke Spalte */}
+        <div className="w-full md:w-1/4 pr-0 md:pr-4 flex items-center justify-between md:border-r border-gray-100 mr-0 md:mr-4">
           <div className="flex flex-col">
-            <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider mb-0.5">{task.roomName}</span>
-            <span className="font-semibold text-gray-800 leading-tight">{task.name}</span>
-            <span className="text-[10px] text-gray-400 uppercase font-bold text-blue-500 mt-1">
-              {getIntervalText(task)}
-            </span>
+            <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">{task.roomName}</span>
+            <span className="font-semibold text-gray-800 text-sm md:text-base leading-tight">{task.name}</span>
+            <span className="text-[9px] text-blue-500 font-bold uppercase mt-0.5">{getIntervalText(task)}</span>
           </div>
           <button
             onClick={() => handleDeleteTask(task.id)}
-            className="text-red-300 hover:text-red-600 opacity-0 group-hover:opacity-100 transition-opacity p-1 rounded hover:bg-red-50"
+            className="text-red-400 hover:text-red-600 md:opacity-0 group-hover:opacity-100 transition-opacity p-2 md:p-1 rounded hover:bg-red-50 text-sm"
             title="Aufgabe löschen"
           >✕</button>
         </div>
-        <div className="w-3/4 flex gap-1">
+        
+        {/* Mobile & PC optimierte Klick-Zellen */}
+        <div className="w-full md:w-3/4 flex gap-1 h-9 md:h-10">
           {task.cells.map((cell) => (
             <button
               key={cell.key}
               onClick={() => handleCellClick(task, cell)}
-              className={`flex-1 h-10 rounded-md transition-all duration-200 shadow-sm border flex items-center justify-center text-xs font-medium ${getCellColor(cell)}`}
+              className={`flex-1 rounded-md transition-all duration-200 shadow-sm border flex items-center justify-center text-[11px] font-medium min-w-0 ${getCellColor(cell)}`}
             >
               {(task.type === 'monthly' || task.type === 'yearly') && cell.rawStatus !== 'done' && (
-                  <span>{cell.index + 1}. Mal</span>
+                <span className="truncate px-0.5">{cell.index + 1}.M</span>
               )}
             </button>
           ))}
@@ -426,33 +408,33 @@ export default function HabitTracker() {
 
   if (!session) return <AuthScreen />;
 
-  // --- RENDER BEREICH KONFIGURATION ---
+  // --- CONFIG SURFACE (BEREICHE) ---
   if (showAreaConfig) {
     return (
-      <div className="p-8 max-w-2xl mx-auto font-sans">
-        <div className="flex justify-between items-center mb-8">
-          <h1 className="text-3xl font-bold text-gray-800">Bereiche verwalten</h1>
-          <button onClick={() => setShowAreaConfig(false)} className="bg-gray-200 text-gray-700 px-4 py-2 rounded hover:bg-gray-300">
-            Zurück zum Tracker
+      <div className="p-4 sm:p-8 max-w-2xl mx-auto font-sans text-gray-800">
+        <div className="flex justify-between items-center mb-6">
+          <h1 className="text-2xl font-bold">Bereiche verwalten</h1>
+          <button onClick={() => setShowAreaConfig(false)} className="bg-gray-200 text-gray-700 px-3 py-1.5 rounded-lg text-sm hover:bg-gray-300 transition-colors">
+            Zurück
           </button>
         </div>
 
-        <div className="bg-white p-6 rounded-lg shadow-sm border border-gray-200 mb-8">
-          <form onSubmit={handleAddArea} className="flex gap-4 items-end mb-6">
+        <div className="bg-white p-4 sm:p-6 rounded-xl shadow-sm border border-gray-200 mb-8">
+          <form onSubmit={handleAddArea} className="flex gap-3 items-end mb-6">
             <div className="flex-1">
-              <label className="block text-sm font-medium text-gray-700 mb-1">Neuer Bereich</label>
-              <input type="text" value={newAreaInput} onChange={(e) => setNewAreaInput(e.target.value)} placeholder="z.B. Persönlich, Auto, Garten..." className="w-full border border-gray-300 rounded-md p-2" />
+              <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Neuer Bereich</label>
+              <input type="text" value={newAreaInput} onChange={(e) => setNewAreaInput(e.target.value)} placeholder="z.B. Persönlich, Auto..." className="w-full border border-gray-300 rounded-lg p-2 text-sm outline-none" />
             </div>
-            <button type="submit" className="bg-blue-600 text-white px-6 py-2 rounded-md hover:bg-blue-700 h-[42px]">Hinzufügen</button>
+            <button type="submit" className="bg-blue-600 text-white text-sm font-medium px-4 py-2 rounded-lg hover:bg-blue-700 h-[38px]">Hinzufügen</button>
           </form>
 
-          <h3 className="text-lg font-semibold text-gray-700 mb-4">Deine Bereiche</h3>
+          <h3 className="text-sm font-bold text-gray-400 uppercase tracking-wider mb-3">Deine Bereiche</h3>
           <ul className="space-y-2">
             {areas.map(area => (
-              <li key={area.id} className="flex justify-between items-center p-3 bg-gray-50 border border-gray-100 rounded">
-                <span className="font-medium text-gray-800">{area.name}</span>
+              <li key={area.id} className="flex justify-between items-center p-3 bg-gray-50 border border-gray-200 rounded-lg">
+                <span className="font-medium">{area.name}</span>
                 {areas.length > 1 && (
-                  <button onClick={() => handleDeleteArea(area.id)} className="text-red-500 hover:text-red-700 text-sm">Löschen</button>
+                  <button onClick={() => handleDeleteArea(area.id)} className="text-red-500 hover:text-red-700 text-sm font-medium">Löschen</button>
                 )}
               </li>
             ))}
@@ -462,148 +444,149 @@ export default function HabitTracker() {
     );
   }
 
-  if (loading && rooms.length === 0) return <div className="p-8 text-center text-gray-500">Lade Daten aus der Cloud...</div>;
+  if (loading && rooms.length === 0) return <div className="p-8 text-center text-gray-500 text-sm">Lade Daten aus der Cloud...</div>;
 
   return (
-    <div className="p-8 max-w-6xl mx-auto font-sans relative">
-      <div className="flex justify-between items-center mb-8">
-        <h1 className="text-3xl font-bold text-gray-800">Cloud Tracker</h1>
-        <div className="flex gap-4 items-center">
-          <span className="text-sm text-gray-500">{session.user.email}</span>
-          <button onClick={() => supabase.auth.signOut()} className="bg-gray-200 text-gray-700 px-3 py-1 rounded text-sm hover:bg-gray-300">
+    <div className="p-3 sm:p-6 max-w-4xl mx-auto font-sans relative text-gray-800 bg-gray-50/50 min-h-screen">
+      
+      {/* APP HEADER */}
+      <div className="flex justify-between items-center mb-6">
+        <h1 className="text-2xl font-black text-gray-900 tracking-tight">Cloud Tracker</h1>
+        <div className="flex gap-3 items-center">
+          <span className="text-xs text-gray-400 hidden sm:inline">{session.user.email}</span>
+          <button onClick={() => supabase.auth.signOut()} className="bg-gray-200/80 text-gray-700 px-2.5 py-1 rounded-md text-xs hover:bg-gray-300 transition-colors">
             Ausloggen
           </button>
         </div>
       </div>
 
-      {/* --- BEREICHS-NAVIGATION --- */}
+      {/* COMPACT RESPONSIVE BEREICHS-NAV */}
       {areas.length > 0 && (
-        <div className="flex justify-between items-center bg-indigo-50 border border-indigo-100 p-4 rounded-xl mb-8 shadow-sm">
-          <div className="flex items-center gap-6">
+        <div className="flex flex-col sm:flex-row justify-between items-center bg-indigo-50 border border-indigo-100 p-3 rounded-xl mb-6 shadow-sm gap-3 sm:gap-0">
+          <div className="flex items-center gap-4 w-full sm:w-auto justify-between sm:justify-start">
             <button 
               onClick={() => setCurrentAreaIndex(prev => prev > 0 ? prev - 1 : areas.length - 1)}
-              className="p-2 bg-white rounded-full shadow hover:bg-indigo-100 transition text-indigo-600"
-            >
-              ◀
-            </button>
-            <div className="text-center min-w-[200px]">
-              <span className="block text-xs uppercase tracking-widest text-indigo-400 font-bold mb-1">Aktueller Bereich</span>
-              <h2 className="text-2xl font-black text-indigo-900">{activeArea?.name}</h2>
+              className="p-1.5 bg-white rounded-full shadow hover:bg-indigo-100 text-indigo-600 transition"
+            >◀</button>
+            <div className="text-center min-w-[140px]">
+              <span className="block text-[9px] uppercase tracking-widest text-indigo-400 font-bold">Bereich</span>
+              <h2 className="text-lg font-black text-indigo-900 leading-tight">{activeArea?.name}</h2>
             </div>
             <button 
               onClick={() => setCurrentAreaIndex(prev => prev < areas.length - 1 ? prev + 1 : 0)}
-              className="p-2 bg-white rounded-full shadow hover:bg-indigo-100 transition text-indigo-600"
-            >
-              ▶
-            </button>
+              className="p-1.5 bg-white rounded-full shadow hover:bg-indigo-100 text-indigo-600 transition"
+            >▶</button>
           </div>
-          <button onClick={() => setShowAreaConfig(true)} className="flex items-center gap-2 text-indigo-600 bg-white px-4 py-2 rounded-lg shadow-sm hover:bg-indigo-100 transition font-medium border border-indigo-200">
+          <button onClick={() => setShowAreaConfig(true)} className="flex items-center gap-1.5 text-xs text-indigo-700 bg-white px-3 py-1.5 rounded-lg shadow-sm hover:bg-indigo-100 transition font-bold border border-indigo-200 w-full sm:w-auto justify-center">
             <span>⚙️</span> Bereiche verwalten
           </button>
         </div>
       )}
 
-      <form onSubmit={handleAddTask} className="mb-8 p-5 bg-white border border-gray-200 rounded-lg shadow-sm flex flex-wrap gap-4 items-end">
-        <div className="flex-1 min-w-[150px]">
-          <label className="block text-sm font-medium text-gray-700 mb-1">Kategorie / Raum</label>
-          <input type="text" value={newRoomName} onChange={(e) => setNewRoomName(e.target.value)} className="w-full border border-gray-300 rounded-md p-2" />
+      {/* COMPACT RESPONSIVE FORM */}
+      <form onSubmit={handleAddTask} className="mb-6 p-4 bg-white border border-gray-200 rounded-xl shadow-sm grid grid-cols-1 sm:grid-cols-2 md:flex md:items-end gap-3">
+        <div className="flex-1">
+          <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Kategorie / Raum</label>
+          <input type="text" value={newRoomName} onChange={(e) => setNewRoomName(e.target.value)} className="w-full border border-gray-300 rounded-lg p-2 text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" />
         </div>
-        <div className="flex-1 min-w-[200px]">
-          <label className="block text-sm font-medium text-gray-700 mb-1">Aufgabe</label>
-          <input type="text" value={newTaskName} onChange={(e) => setNewTaskName(e.target.value)} className="w-full border border-gray-300 rounded-md p-2" />
+        <div className="flex-1">
+          <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Aufgabe</label>
+          <input type="text" value={newTaskName} onChange={(e) => setNewTaskName(e.target.value)} className="w-full border border-gray-300 rounded-lg p-2 text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500 outline-none" />
         </div>
-        <div>
-          <label className="block text-sm font-medium text-gray-700 mb-1">Intervall</label>
+        <div className="sm:col-span-2 md:col-span-1">
+          <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Intervall</label>
           <div className="flex gap-2">
             {intervalType !== 'daily' && (
-              <input type="number" min="1" max="365" value={intervalCount} onChange={(e) => setIntervalCount(Number(e.target.value))} className="w-16 border border-gray-300 rounded-md p-2 text-center" />
+              <input type="number" min="1" max="365" value={intervalCount} onChange={(e) => setIntervalCount(Number(e.target.value))} className="w-14 border border-gray-300 rounded-lg p-2 text-center text-sm" />
             )}
-            <select value={intervalType} onChange={(e) => { setIntervalType(e.target.value); if (e.target.value === 'daily') setIntervalCount(1); }} className="border border-gray-300 rounded-md p-2 bg-white">
+            <select value={intervalType} onChange={(e) => { setIntervalType(e.target.value); if (e.target.value === 'daily') setIntervalCount(1); }} className="flex-1 md:w-44 border border-gray-300 rounded-lg p-2 bg-white text-sm">
               <option value="daily">Täglich</option>
-              <option value="weekly">n-mal pro Woche</option>
-              <option value="monthly">n-mal pro Monat</option>
-              <option value="yearly">n-mal pro Jahr</option>
+              <option value="weekly">pro Woche</option>
+              <option value="monthly">pro Monat</option>
+              <option value="yearly">pro Jahr</option>
             </select>
           </div>
         </div>
-        <button type="submit" className="bg-blue-600 text-white px-6 py-2 rounded-md hover:bg-blue-700 h-[42px]">Hinzufügen</button>
+        <button type="submit" className="bg-blue-600 text-white font-medium text-sm px-5 py-2 rounded-lg hover:bg-blue-700 h-[38px] w-full md:w-auto transition-colors sm:col-span-2 md:col-span-1 mt-2 md:mt-0">
+          Hinzufügen
+        </button>
       </form>
 
-      {/* --- SORTIERUNG, NAVIGATION & KOPFZEILE --- */}
-      <div className="flex mb-4 relative sticky top-0 z-10 bg-white py-4 border-b border-gray-100 shadow-sm -mx-4 px-4">
-        <div className="w-1/4 pr-4 flex items-end gap-3 mr-4">
-          <div className="flex gap-2 bg-gray-100 p-1 rounded-lg border border-gray-200">
+      {/* FILTER & KALENDER-NAVIGATION */}
+      <div className="flex mb-3 relative sticky top-0 z-10 bg-gray-50 py-3 border-b border-gray-200 -mx-3 px-3">
+        <div className="w-1/4 pr-2 flex items-end gap-1.5 mr-4">
+          <div className="flex gap-1 bg-gray-200 p-1 rounded-lg text-[11px] font-bold">
             <button 
               onClick={() => setSortBy('room')}
-              className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${sortBy === 'room' ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500 hover:text-gray-700'}`}
-            >Nach Raum</button>
+              className={`px-2 py-1 rounded-md transition-colors ${sortBy === 'room' ? 'bg-white shadow-sm text-gray-800' : 'text-gray-500'}`}
+            >Raum</button>
             <button 
               onClick={() => setSortBy('urgency')}
-              className={`px-4 py-1.5 rounded-md text-sm font-medium transition-colors ${sortBy === 'urgency' ? 'bg-white shadow-sm text-red-600' : 'text-gray-500 hover:text-gray-700'}`}
-            >Nach Dringlichkeit</button>
+              className={`px-2 py-1 rounded-md transition-colors ${sortBy === 'urgency' ? 'bg-white shadow-sm text-red-600' : 'text-gray-500'}`}
+            >⚠️</button>
           </div>
           
           <div className="flex flex-col items-center justify-end">
             {weekOffset !== 0 && (
-               <button onClick={() => setWeekOffset(0)} className="text-[10px] text-blue-500 hover:underline mb-1 font-semibold tracking-wider uppercase">Heute</button>
+               <button onClick={() => setWeekOffset(0)} className="text-[9px] text-blue-500 hover:underline font-bold uppercase mb-0.5 tracking-wider">Jetzt</button>
             )}
             <button 
               onClick={() => setWeekOffset(prev => prev - 1)} 
-              className="p-1.5 px-3 bg-white border border-gray-300 hover:bg-gray-50 rounded-md text-gray-600 shadow-sm transition-colors mb-[2px]" 
-              title="Eine Woche zurück"
-            >
-              ◀
-            </button>
+              className="p-1 px-2.5 bg-white border border-gray-300 hover:bg-gray-100 rounded-md text-xs text-gray-600 shadow-sm" 
+            >◀</button>
           </div>
         </div>
 
+        {/* Kurze Wochentage & Zahlen für Mobile optimiert */}
         <div className="w-3/4 flex gap-1 items-end relative">
           {block.dates.map((d) => (
-            <div key={d.iso} className="flex-1 text-center">
-              <div className="text-xs font-bold text-gray-500">{d.display.split(' ')[0]}</div>
-              <div className="text-[10px] text-gray-400">{d.display.split(' ')[1]}</div>
+            <div key={d.iso} className="flex-1 text-center min-w-0">
+              <div className="text-[10px] md:text-xs font-bold text-gray-500 uppercase truncate">
+                {d.display.split(' ')[0].substring(0, 2)}
+              </div>
+              <div className="text-[9px] text-gray-400 font-mono mt-0.5">
+                {d.display.split(' ')[1].split('.')[0]}
+              </div>
             </div>
           ))}
           
           <button 
             onClick={() => setWeekOffset(prev => prev + 1)} 
-            className="absolute -right-10 bottom-0 p-1.5 px-2 text-gray-400 hover:text-gray-700 hover:bg-gray-100 rounded transition-colors mb-2" 
-            title="Eine Woche vor"
-          >
-            ▶
-          </button>
+            className="absolute -right-8 bottom-0 p-1 px-1.5 text-gray-400 hover:text-gray-700 hover:bg-gray-200 rounded transition-colors" 
+          >▶</button>
         </div>
       </div>
 
-      <div className="mb-12">
+      {/* HAUPT-TASKLISTE */}
+      <div className="mb-8">
         {frequentTasks.length === 0 ? (
-           <div className="text-center py-12 bg-gray-50 rounded-lg border border-dashed border-gray-300 text-gray-500">
-             Keine Aufgaben in diesem Bereich gefunden. Füge oben eine hinzu!
+           <div className="text-center py-8 bg-white rounded-xl border border-dashed border-gray-300 text-sm text-gray-400 italic">
+             Keine Aufgaben in diesem Bereich.
            </div>
         ) : (
           renderTaskList(frequentTasks)
         )}
       </div>
 
+      {/* LANGZEITAUFGABEN */}
       {rareTasks.length > 0 && (
-        <div className="mt-12 bg-gray-50 p-6 rounded-xl border border-gray-200">
-          <h2 className="text-lg font-bold mb-4 text-gray-600 flex items-center gap-2">
-            <span>Langzeit-Aufgaben (Seltener als monatlich)</span>
-          </h2>
+        <div className="mt-8 bg-gray-100 p-4 rounded-xl border border-gray-200">
+          <h2 className="text-xs font-bold tracking-wider uppercase mb-3 text-gray-500">Langzeit-Aufgaben</h2>
           {renderTaskList(rareTasks)}
         </div>
       )}
 
-      <div className="mt-12 bg-white border border-gray-200 rounded-lg p-5 shadow-sm">
-        <h2 className="text-xl font-bold mb-4 text-gray-800">Aktivitäten-Log (Alle Bereiche)</h2>
+      {/* AKTIVITÄTEN-LOG */}
+      <div className="mt-8 bg-white border border-gray-200 rounded-xl p-4 shadow-sm">
+        <h2 className="text-sm font-bold uppercase tracking-wider mb-3 text-gray-400">Aktivitäten-Log (Alle Bereiche)</h2>
         {log.length === 0 ? (
-          <p className="text-gray-500 italic">Noch keine Aufgaben erledigt.</p>
+          <p className="text-xs text-gray-400 italic">Noch keine Aufgaben erledigt.</p>
         ) : (
-          <ul className="max-h-60 overflow-y-auto space-y-2">
+          <ul className="max-h-48 overflow-y-auto space-y-2 divide-y divide-gray-50 text-xs">
             {log.map(entry => (
-              <li key={entry.id} className="text-sm border-b border-gray-100 pb-2 flex justify-between">
-                <span><span className="text-green-600 font-bold">✓</span> {entry.taskName}</span>
-                <span className="text-gray-400 text-xs">Erledigt am {entry.timestamp}</span>
+              <li key={entry.id} className="pt-2 first:pt-0 flex justify-between gap-4">
+                <span className="font-medium"><span className="text-green-600 font-bold mr-1">✓</span> {entry.taskName}</span>
+                <span className="text-gray-400 font-mono shrink-0">{entry.timestamp}</span>
               </li>
             ))}
           </ul>
@@ -613,6 +596,7 @@ export default function HabitTracker() {
   );
 }
 
+// --- LOGIN INTERFACE ---
 function AuthScreen() {
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -630,14 +614,14 @@ function AuthScreen() {
   };
 
   return (
-    <div className="flex flex-col items-center justify-center min-h-screen bg-gray-100 font-sans">
-      <div className="p-8 bg-white shadow-xl rounded-lg w-full max-w-sm">
-        <h2 className="text-3xl font-bold mb-8 text-center text-gray-800">Habit Tracker</h2>
-        <input type="email" placeholder="E-Mail" className="w-full p-3 mb-4 border border-gray-300 rounded" onChange={e => setEmail(e.target.value)} />
-        <input type="password" placeholder="Passwort" className="w-full p-3 mb-8 border border-gray-300 rounded" onChange={e => setPassword(e.target.value)} />
-        <div className="flex flex-col gap-3">
-          <button onClick={() => handleLogin('login')} disabled={loading} className="w-full bg-blue-600 text-white p-3 rounded hover:bg-blue-700">{loading ? 'Lädt...' : 'Login'}</button>
-          <button onClick={() => handleLogin('signup')} disabled={loading} className="w-full bg-white text-blue-600 border border-blue-600 p-3 rounded hover:bg-blue-50">Registrieren</button>
+    <div className="flex flex-col items-center justify-center min-h-screen bg-gray-50 font-sans p-4">
+      <div className="p-6 bg-white shadow-xl rounded-2xl w-full max-w-sm border border-gray-100">
+        <h2 className="text-2xl font-black mb-6 text-center text-gray-800 tracking-tight">Habit Tracker</h2>
+        <input type="email" placeholder="E-Mail" className="w-full p-3 mb-3 border border-gray-300 rounded-lg text-sm outline-none" onChange={e => setEmail(e.target.value)} />
+        <input type="password" placeholder="Passwort" className="w-full p-3 mb-6 border border-gray-300 rounded-lg text-sm outline-none" onChange={e => setPassword(e.target.value)} />
+        <div className="flex flex-col gap-2">
+          <button onClick={() => handleLogin('login')} disabled={loading} className="w-full bg-blue-600 font-medium text-sm text-white p-3 rounded-lg hover:bg-blue-700 transition-colors">{loading ? 'Lädt...' : 'Login'}</button>
+          <button onClick={() => handleLogin('signup')} disabled={loading} className="w-full bg-white font-medium text-sm text-blue-600 border border-blue-600 p-3 rounded-lg hover:bg-blue-50 transition-colors">Registrieren</button>
         </div>
       </div>
     </div>
