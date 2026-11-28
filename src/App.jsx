@@ -82,6 +82,7 @@ export default function HabitTracker() {
   const [newTaskName, setNewTaskName] = useState('');
   const [intervalType, setIntervalType] = useState('daily');
   const [intervalCount, setIntervalCount] = useState(1);
+  const [newEffort, setNewEffort] = useState('mittel');
 
   useEffect(() => {
     supabase.auth.getSession().then(({ data: { session } }) => setSession(session));
@@ -194,11 +195,20 @@ export default function HabitTracker() {
         room_id: roomId,
         name: newTaskName,
         type: intervalType,
-        count: intervalType === 'daily' ? 1 : intervalCount
+        count: intervalType === 'daily' ? 1 : intervalCount,
+        aufwand: newEffort
       }]);
       setNewTaskName('');
       fetchData();
     }
+  };
+
+  const EFFORT_ORDER = ['einfach', 'mittel', 'schwer'];
+  const handleCycleEffort = async (task) => {
+    const current = EFFORT_ORDER.indexOf(task.aufwand || 'mittel');
+    const next = EFFORT_ORDER[(current + 1) % EFFORT_ORDER.length];
+    setRooms(prev => prev.map(r => ({ ...r, tasks: (r.tasks || []).map(t => t.id === task.id ? { ...t, aufwand: next } : t) })));
+    await supabase.from('tasks').update({ aufwand: next }).eq('id', task.id);
   };
 
   const handleDeleteTask = async (taskId) => {
@@ -335,6 +345,12 @@ export default function HabitTracker() {
     return 'bg-white hover:bg-gray-100 text-gray-400 border-gray-300';
   };
 
+  const getEffortClass = (aufwand) => {
+    if (aufwand === 'einfach') return 'bg-emerald-50 text-emerald-700 border-emerald-200';
+    if (aufwand === 'schwer') return 'bg-purple-50 text-purple-700 border-purple-200';
+    return 'bg-amber-50 text-amber-700 border-amber-200';
+  };
+
   const getIntervalText = (task) => {
     if (task.type === 'daily') return 'Täglich';
     const typeNames = { weekly: 'Woche', monthly: 'Monat', yearly: 'Jahr' };
@@ -379,7 +395,14 @@ export default function HabitTracker() {
           <div className="flex flex-col">
             <span className="text-[10px] font-bold text-gray-400 uppercase tracking-wider">{task.roomName}</span>
             <span className="font-semibold text-gray-800 text-sm md:text-base leading-tight">{task.name}</span>
-            <span className="text-[9px] text-blue-500 font-bold uppercase mt-0.5">{getIntervalText(task)}</span>
+            <div className="flex items-center gap-1.5 mt-0.5">
+              <span className="text-[9px] text-blue-500 font-bold uppercase">{getIntervalText(task)}</span>
+              <button
+                onClick={() => handleCycleEffort(task)}
+                className={`text-[9px] font-bold uppercase px-1.5 py-px rounded border ${getEffortClass(task.aufwand)}`}
+                title="Aufwand ändern (antippen)"
+              >{task.aufwand || 'mittel'}</button>
+            </div>
           </div>
           <button
             onClick={() => handleDeleteTask(task.id)}
@@ -506,6 +529,14 @@ export default function HabitTracker() {
               <option value="yearly">pro Jahr</option>
             </select>
           </div>
+        </div>
+        <div>
+          <label className="block text-xs font-bold text-gray-500 uppercase mb-1">Aufwand</label>
+          <select value={newEffort} onChange={(e) => setNewEffort(e.target.value)} className="w-full md:w-28 border border-gray-300 rounded-lg p-2 bg-white text-sm">
+            <option value="einfach">Einfach</option>
+            <option value="mittel">Mittel</option>
+            <option value="schwer">Schwer</option>
+          </select>
         </div>
         <button type="submit" className="bg-blue-600 text-white font-medium text-sm px-5 py-2 rounded-lg hover:bg-blue-700 h-[38px] w-full md:w-auto transition-colors sm:col-span-2 md:col-span-1 mt-2 md:mt-0">
           Hinzufügen
